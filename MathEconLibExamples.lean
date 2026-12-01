@@ -30,6 +30,7 @@ public import MathEconLibExamples.Mechanism.PostedPriceUtility
 public import MathEconLibExamples.Mechanism.FeasibleEfficiency
 public import MathEconLibExamples.Mechanism.PriorityOptOut
 public import MathEconLibExamples.Mechanism.SecondPricePivot
+public import MathEconLibExamples.Mechanism.SecondPriceRochet
 public import MathEconLibExamples.Mechanism.TwoGoodEfficiency
 public import MathEconLibExamples.Mechanism.TwoGoodPivot
 public import MathEconLibExamples.Preferences.Finite
