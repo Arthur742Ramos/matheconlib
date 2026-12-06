@@ -5,10 +5,10 @@ Authors: Arthur Freitas Ramos
 -/
 module
 
+public import MathEconLib.ForMathlib.Order.SaddlePoint
 public import MathEconLib.GameTheory.Strategic.Basic
 public import Mathlib.Algebra.Order.Group.Defs
 public import Mathlib.Data.Fin.Tuple.Basic
-public import Mathlib.Order.SaddlePoint
 
 /-!
 # Zero-sum games: Nash equilibria are saddle points
@@ -26,6 +26,10 @@ have different action types.
   is equivalent to the two saddle inequalities for player 0's payoff.
 * `StrategicGame.isNash_iff_isSaddlePointOn_of_zeroSum`: The same statement in terms of
   Mathlib's `IsSaddlePointOn`, with the minimizing action first.
+* `StrategicGame.payoff_zero_eq_of_isSaddlePointOn`: Any two profiles whose actions form saddle
+  points of player 0's payoff give player 0 the same payoff.
+* `StrategicGame.payoff_eq_of_isNash_of_zeroSum`: In a zero-sum two-player game, every player
+  receives the same payoff in any two Nash equilibria.
 
 ## Tags
 
@@ -79,5 +83,29 @@ theorem isNash_iff_isSaddlePointOn_of_zeroSum [AddCommGroup V] [PartialOrder V]
     refine ⟨fun a₀ ↦ ?_, fun a₁ ↦ ?_⟩
     · simpa using h (s 1) a₀
     · simpa using h a₁ (s 0)
+
+/-- Two profiles whose actions form saddle points of player 0's payoff, with player 1's minimizing
+action first, give player 0 the same payoff. This needs no zero-sum assumption. -/
+theorem payoff_zero_eq_of_isSaddlePointOn [PartialOrder V] (G : StrategicGame (Fin 2) A V)
+    {s s' : ∀ i, A i}
+    (hs : IsSaddlePointOn Set.univ Set.univ
+      (fun (a₁ : A 1) (a₀ : A 0) ↦ G.payoff 0 ((piFinTwoEquiv A).symm (a₀, a₁))) (s 1) (s 0))
+    (hs' : IsSaddlePointOn Set.univ Set.univ
+      (fun (a₁ : A 1) (a₀ : A 0) ↦ G.payoff 0 ((piFinTwoEquiv A).symm (a₀, a₁))) (s' 1) (s' 0)) :
+    G.payoff 0 s = G.payoff 0 s' := by
+  rw [← (piFinTwoEquiv A).symm_apply_apply s, ← (piFinTwoEquiv A).symm_apply_apply s']
+  exact (hs.value_eq (Set.mem_univ _) (Set.mem_univ _) (Set.mem_univ _) (Set.mem_univ _) hs' :)
+
+/-- In a two-player zero-sum game, each player receives the same payoff in any two Nash
+equilibria. -/
+theorem payoff_eq_of_isNash_of_zeroSum [AddCommGroup V] [PartialOrder V] [IsOrderedAddMonoid V]
+    (G : StrategicGame (Fin 2) A V) (hG : G.payoff 1 = -G.payoff 0) {s s' : ∀ i, A i}
+    (hs : G.IsNash s) (hs' : G.IsNash s') (i : Fin 2) :
+    G.payoff i s = G.payoff i s' := by
+  have h₀ := G.payoff_zero_eq_of_isSaddlePointOn
+    ((G.isNash_iff_isSaddlePointOn_of_zeroSum hG s).1 hs)
+    ((G.isNash_iff_isSaddlePointOn_of_zeroSum hG s').1 hs')
+  revert i
+  simp [Fin.forall_fin_two, hG, h₀]
 
 end MathEconLib.GameTheory.StrategicGame
