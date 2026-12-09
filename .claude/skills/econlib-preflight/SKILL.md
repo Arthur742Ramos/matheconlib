@@ -2,12 +2,13 @@
 name: econlib-preflight
 description: Preflight a MathEconLib change before opening or updating a PR, or before posting a review. Pins the reviewed commit, routes design-first work, audits statements and public-import tests against lessons from past reviews, and runs a cheap focused validation whose report separates what ran from what did not. Use only when invoked as /econlib-preflight.
 disable-model-invocation: true
-argument-hint: "[PR number | branch | commit] (default: working tree vs upstream main)"
+argument-hint: "[PR number | branch | commit] (default: live working-tree snapshot vs upstream main)"
 ---
 
 # MathEconLib preflight
 
-Target: `$ARGUMENTS` (empty means the current checkout against upstream `main`).
+Target: `$ARGUMENTS` (empty means a snapshot of the current working tree, including uncommitted and
+untracked files, against upstream `main`).
 
 The policy lives in the repository, not here. Read the parts each step names in
 `CONTRIBUTING.md`, `DESIGN.md`, `docs/REVIEWING.md`, `docs/TOOLING.md`, and `AGENTS.md`;
@@ -18,19 +19,66 @@ LLM-assisted review workflow).
 
 ## 1. Pin what is being checked
 
-Record before reading anything else, and report every later result against these values:
+Record before reading anything else, and report every later result against these values.
+Never `git checkout`, `switch`, `reset`, `stash`, or `add` in the caller's worktree or
+index; fetch only into `FETCH_HEAD`, and never modify a branch.
 
 ```sh
-git fetch https://github.com/matheconlib/matheconlib.git main   # base; do not modify any branch
-base=$(git rev-parse FETCH_HEAD)
-head=$(git rev-parse HEAD)          # or the PR head commit you checked out detached
-git merge-base "$base" "$head"
-git diff --stat "$(git merge-base "$base" "$head")" "$head"
+up=https://github.com/matheconlib/matheconlib.git
+scratch=$(mktemp -d)
+git status --porcelain=v1 --untracked-files=all > "$scratch/caller-status.before"
 ```
 
-A result obtained at another commit (an older branch tip, `main`, a later push) is not
-evidence for this one. If the diff touches only Markdown or other non-Lean files, say so
-and skip the Lean steps below; do not start a Lean build for a documentation-only change.
+Resolve the target to one exact `head` commit and one exact `base` commit:
+
+- **No argument: live snapshot.** The caller's HEAD plus staged, unstaged, and untracked
+  (not ignored) files, captured in a temporary index so the real one is untouched:
+
+  ```sh
+  cp "$(git rev-parse --git-path index)" "$scratch/index"
+  GIT_INDEX_FILE="$scratch/index" git add -A
+  tree=$(GIT_INDEX_FILE="$scratch/index" git write-tree)
+  head=$(git -c user.name=preflight -c user.email=preflight@invalid \
+         commit-tree "$tree" -p HEAD -m 'preflight snapshot (uncommitted)')
+  git fetch --no-tags "$up" main && base=$(git rev-parse FETCH_HEAD)
+  ```
+
+  `$head` is an unreferenced object, not a commit anyone pushed. Label it `uncommitted
+  snapshot <head> on HEAD <sha>`, list the dirty paths from `caller-status.before`, and
+  name any ignored `.lean` file (`git status --ignored --porcelain -- '*.lean'`), since it
+  is excluded. Results for it are never evidence for HEAD, the branch, or a PR.
+- **PR number:** resolve it against upstream `matheconlib/matheconlib` (not the fork)
+  unless the caller names another repository:
+
+  ```sh
+  gh api repos/matheconlib/matheconlib/pulls/<n> \
+    --jq '.head.sha, .base.ref, .base.sha, .base.repo.full_name, .state'
+  git fetch --no-tags "$up" pull/<n>/head && head=$(git rev-parse FETCH_HEAD)
+  git fetch --no-tags "$up" <base.ref> && base=$(git rev-parse FETCH_HEAD)
+  ```
+
+  Stop if the fetched head differs from the API `head.sha` (a push landed; re-pin), and
+  record the API `base.sha` beside `base` if they differ.
+- **Branch or commit:** `head=$(git rev-parse --verify "<ref>^{commit}")`, fetching the
+  named remote branch or SHA first if it is not local; base is upstream `main` as above.
+  If a local and a remote branch of that name differ, report both and say which you used.
+
+If `gh`, the network, or the object is unavailable, report the target as unresolved and
+stop; do not fall back to HEAD or to another revision. Then fix the contribution scope,
+using the merge base everywhere (the local equivalent of CI's test-merge comparison):
+
+```sh
+merge=$(git merge-base "$base" "$head")
+git diff --name-status "$merge" "$head"     # includes the snapshot's untracked files
+git diff --stat "$merge" "$head"
+git worktree add --detach "$scratch/wt" "$head"   # disposable; all checks below run here
+```
+
+A result obtained at another commit (an older branch tip, `main`, a later push, the
+committed HEAD without the snapshot's edits) is not evidence for this one. If every
+changed path is Markdown or other non-Lean, say so and skip the Lean steps below; do not
+start a Lean build for a documentation-only change. Scripts in the worktree come from the
+reviewed revision: read any `scripts/` change in the diff before running them.
 
 ## 2. Route: design-first or leaf
 
@@ -100,21 +148,27 @@ For each new or changed public declaration (`docs/REVIEWING.md` step 4;
    general shape claimed, and applies it. `#check Name` only shows that the name exists;
    it does not catch a narrowed hypothesis, a changed binder, or an added instance
    argument (#377, #381, #456).
-3. When a re-export or umbrella boundary is new, run the mutation check once: in a scratch
-   edit, turn the umbrella's `public import <Leaf>` into a plain `import` (or make the
-   declaration `private`), build the test module and confirm it **fails**, then restore
-   with `git checkout -- <file>`, rebuild, confirm it passes, and confirm `git status` is
-   clean. Report the failing error count (#377, #381).
+3. When a re-export or umbrella boundary is new, run the mutation check once, only in
+   the disposable `$scratch/wt` (never the caller's tree or index) and only after the
+   baseline `lake build <TestModule>` passes there. Turn the umbrella's
+   `public import <Leaf>` into a plain `import` (or make the declaration `private`) and
+   rebuild. The guard is shown only if the build fails because the pinned declaration
+   is not visible (an unknown identifier or constant naming it, at the test's pin); any
+   other failure (syntax, an unrelated module, toolchain, timeout) is inconclusive. Then
+   `git -C "$scratch/wt" checkout -- <file>`, rebuild, confirm it passes again, and
+   confirm `git -C "$scratch/wt" status --porcelain` is empty. Report the error line
+   and count (#377, #381).
 
 ## 5. Focused validation
 
 Start with checks that need no Lean toolchain, then build only what the diff reaches.
 
 ```sh
-git diff --check "$base" "$head"
-python3 scripts/check-nolints.py "$base" "$head"
-bash scripts/check-headers.sh
-git diff "$base" "$head" -- '*.lean' | rg '^\+.*(sorry|admit|native_decide|nolint|set_option linter|maxHeartbeats|public import Mathlib)'
+cd "$scratch/wt"
+git diff --check "$merge" "$head"
+python3 scripts/check-nolints.py "$merge" "$head"
+bash scripts/check-headers.sh               # lists files of $head, so snapshot files count
+git diff "$merge" "$head" -- '*.lean' | rg '^\+.*(sorry|admit|native_decide|nolint|set_option linter|maxHeartbeats|public import Mathlib)'
 # with Lean available:
 lake exe cache get
 bash scripts/update-imports.sh --check
@@ -128,7 +182,7 @@ asked or when CI did not run (`docs/REVIEWING.md` step 6).
 ## 6. Report
 
 ```text
-Reviewed: <head SHA>   Base: upstream main <base SHA>   Merge base: <SHA>
+Reviewed: <head SHA>   Base: upstream <base ref> <base SHA>   Merge base: <SHA>
 Route: leaf | design-first (<issue link or "none found">)
 Ran:    <exact command> -> <exit code / key output line>
 Not run: <command> - <reason>
@@ -136,5 +190,10 @@ Hosted CI: <status at head SHA, or "not observed">
 Blockers / Optional improvements / Future redesign  (docs/TOOLING.md classifications)
 ```
 
+When finished, `git worktree remove --force "$scratch/wt"` and confirm the caller's
+`git status --porcelain=v1 --untracked-files=all` still matches `caller-status.before`.
+
+For a live snapshot, the first line reads `Reviewed: uncommitted snapshot <SHA> on HEAD
+<SHA>`, and nothing in the report says the change is committed, pushed, or CI-ready.
 Each finding cites a file and line at the reviewed SHA. Never report a check as passing
 that was not run at that SHA, and never present hosted CI results you did not see.
