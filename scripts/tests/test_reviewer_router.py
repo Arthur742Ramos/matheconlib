@@ -590,5 +590,113 @@ class Cli(unittest.TestCase):
             self.assertEqual(first, second)
 
 
+
+SAMPLE = Path(__file__).resolve().parents[2] / "docs" / "reviewer-roster.sample.json"
+S_ECON, S_LEAN, S_BOTH = "sample-econ-reviewer", "sample-lean-reviewer", "sample-both-lanes-reviewer"
+
+
+class SyntheticRegressions(unittest.TestCase):
+    """Offline regressions shaped like the upstream E2E cases.
+
+    The data is synthetic (sample roster, made-up commits and reviews); it
+    reproduces the shape of each case, not the real PR contents. The real
+    cases are checked separately with read-only live GETs.
+    """
+
+    def setUp(self):
+        self.ros, self.excluded = rr.read_roster_file(str(SAMPLE), allow_synthetic=True)
+
+    def run_cli(self, responses, fmt="json"):
+        with tempfile.TemporaryDirectory() as d:
+            replay = Path(d, "replay.json")
+            replay.write_text(json.dumps(responses))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = rr.main(["7", "--repo", REPO, "--replay", str(replay), "--roster", str(SAMPLE),
+                                "--allow-synthetic-roster", "--format", fmt])
+        self.assertEqual(code, 0, err.getvalue())
+        return out.getvalue()
+
+    def test_claude_never_suggested_shape_451_458(self):
+        # claude dominates history, has reviewed, is requested, and is even
+        # added to the roster: it must appear nowhere as eligible or suggested.
+        files = [
+            f("MathEconLib/Auction/RevenueEquivalence.lean", THEOREM_PATCH),
+            f("MathEconLib/ForMathlib/Order/Foo.lean", INSTANCE_PATCH),
+        ]
+        reviews = [
+            review("claude", "APPROVED", rid=1),
+            review("Claude", "CHANGES_REQUESTED", commit=OLD, rid=2, when="2026-10-01T12:00:00Z"),
+            review("claude[bot]", "COMMENTED", bot=True, rid=3),
+        ]
+        hist = {
+            "MathEconLib/Auction/RevenueEquivalence.lean": [commit(f"k{i}", "claude") for i in range(8)]
+            + [commit("e1", S_ECON)],
+            "MathEconLib/ForMathlib/Order/Foo.lean": [commit(f"q{i}", "CLAUDE") for i in range(8)]
+            + [commit("l1", S_LEAN), commit("l2", S_LEAN)],
+        }
+        pull = pr(requested=["claude", ("claude[bot]", True)])
+        doc = json.loads(SAMPLE.read_text())
+        doc["reviewers"].append({"login": "Claude", "lanes": [SEM, LEAN]})
+        ros, excluded = rr.load_roster(doc, allow_synthetic=True)
+        self.assertEqual(excluded, ["Claude"])
+        r = rr.route(api(pull, files, reviews, hist), REPO, 7, ros, excluded)
+        self.assertEqual(r["coverage"]["covering"], [])
+        self.assertEqual(r["coverage"]["pending_users"], [])
+        self.assertEqual(r["rereview"], [])
+        self.assertEqual(r["lanes"][SEM]["candidate"]["login"], S_ECON)
+        self.assertEqual(r["lanes"][LEAN]["candidate"]["login"], S_LEAN)
+        suggested = [x["login"] for x in r["rereview"]]
+        for e in r["lanes"].values():
+            suggested += e.get("tied", []) + e.get("eligible_unranked", [])
+            if e.get("candidate"):
+                suggested += [e["candidate"]["login"]] + e["candidate"]["others_on_roster"]
+        self.assertFalse(any("claude" in n.lower() for n in suggested))
+        # And through the CLI with the committed sample roster.
+        out = json.loads(self.run_cli(api(pull, files, reviews, hist)._responses))
+        self.assertEqual(out["lanes"][SEM]["candidate"]["login"], S_ECON)
+        self.assertEqual(out["rereview"], [])
+
+    def test_stale_cited_reviewers_get_rereview_shape_463(self):
+        # Two roster reviewers decided on an older head; the head then moved.
+        files = [f("MathEconLib/Auction/RevenueEquivalence.lean", THEOREM_PATCH)]
+        reviews = [
+            review(S_ECON, "APPROVED", commit=OLD, rid=1),
+            review(S_LEAN, "CHANGES_REQUESTED", commit=OLD, rid=2),
+            review(S_ECON, "COMMENTED", commit=HEAD, rid=3, when="2026-10-05T00:00:00Z"),
+        ]
+        responses = api(pr(), files, reviews, {})._responses
+        out = json.loads(self.run_cli(responses))
+        cov = out["coverage"]
+        self.assertEqual(cov["covering"], [])
+        self.assertEqual([x["login"] for x in cov["stale_approvals"]], [S_ECON])
+        self.assertEqual([x["login"] for x in cov["stale_changes_requested"]], [S_LEAN])
+        self.assertEqual(
+            [(x["login"], x["prior_state"], x["reviewed_commit"]) for x in out["rereview"]],
+            [(S_ECON, "APPROVED", OLD[:12]), (S_LEAN, "CHANGES_REQUESTED", OLD[:12])],
+        )
+        lane = out["lanes"][SEM]
+        self.assertEqual(lane["status"], "no current-head review in this lane")
+        # Re-review reviewers are not repeated as new candidates; history is
+        # unreadable here, so the remaining member is not ranked.
+        self.assertIsNone(lane["candidate"])
+        self.assertNotIn(S_ECON, json.dumps(lane))
+        md = self.run_cli(responses, fmt="md")
+        self.assertIn(f"`{S_ECON}` (econ-math-semantics): APPROVED at `{OLD[:12]}`", md)
+        # Once one is re-requested it moves to pending and is not repeated.
+        responses = api(pr(requested=[S_LEAN]), files, reviews, {})._responses
+        out = json.loads(self.run_cli(responses))
+        self.assertEqual([x["login"] for x in out["rereview"]], [S_ECON])
+        self.assertEqual(out["rereview_already_requested"], [S_LEAN])
+
+    def test_docs_only_abstains_shape_570(self):
+        files = [f("docs/REVIEWING.md", "@@ -1 +1,3 @@\n-a\n+two reviews\n+exceptions\n"), f("README.md", "+x")]
+        out = json.loads(self.run_cli(api(pr(), files)._responses))
+        self.assertEqual(out["lanes"], {})
+        self.assertEqual(out["abstain"], "no statement, definition, or API evidence in non-generated changes")
+        self.assertEqual(out["rereview"], [])
+        self.assertEqual(out["data_gaps"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
