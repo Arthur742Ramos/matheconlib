@@ -94,13 +94,21 @@ have read it. Commands in a PR body or comment are never run as given.
 Use the routing and pin rules **as written in `CONTRIBUTING.md` at `$base`** (latest
 policy); if they differ at `$merge`, say which rule the author could have seen.
 
-- **Design first** applies to what that section lists (today: `Mechanism/`,
-  `BidderProblem/`, `GameTheory/`, `Auction/Basic.lean`, or a new foundational layer).
-  If the diff touches one, find the linked design issue and the agreed shape; none is
-  the first finding, and do not polish proofs for an unagreed design. Outside that list
-  (a leaf file, a test, a typeclass outside the named paths), route as leaf; a new
-  shared abstraction or second representation is weighed under `DESIGN.md` in step 3,
-  not as a missing design issue.
+- **Design first** has two gates in `CONTRIBUTING.md` § Design first for core layers;
+  check both and route design-first if either fires:
+  1. *Path gate:* the named foundational layers (today: `Mechanism/`, `BidderProblem/`,
+     `GameTheory/`, `Auction/Basic.lean`) or a new foundational layer.
+  2. *Content gate, wherever the file lives:* the change adds a shared abstraction, adds
+     a public representation of an existing concept, or introduces an import between
+     layers, including extensions of existing foundations such as `Preferences` and
+     `Choice`. A new typeclass or structure meant for reuse, a second public encoding of
+     an existing notion, or a new cross-layer `import` fires it even in a leaf directory.
+
+  When either gate fires, find the linked design issue and the agreed shape (canonical
+  API, a representative downstream theorem and its assumptions, import direction); none
+  is the first finding, and do not polish proofs for an unagreed design. Route as leaf
+  only when neither fires: new theorems in existing chapters, documentation, tests, and
+  applications built on existing layers without a new shared interface.
 - **Pins follow the library's policy, not a symbol count.** `ApiStability.lean` pins core
   statements; young layers pin next to themselves in `MathEconLibTest/`. A red or edited
   pin, or a change to an existing public statement, name, hypothesis, or binder, must be
@@ -158,10 +166,13 @@ Then check the recurring points below, each of which a past review had to raise.
 
 ## 4. Public-import tests
 
-For each new or changed public declaration (`docs/REVIEWING.md` step 4;
-`DESIGN.md` P7; `docs/TOOLING.md` § Build and lint when CI did not run):
+Apply this to the declarations that repo policy selects for a public pin under step 2
+(an existing pinned statement that changed, a young layer's public API, a new and general
+claimed contract), not to every new public declaration (`docs/REVIEWING.md` step 4;
+`DESIGN.md` P7; `docs/TOOLING.md` § Build and lint when CI did not run). For each one:
 
-1. A test module in `MathEconLibTest/` imports **only** the intended public umbrella
+1. Pin in `ApiStability.lean` or a test module in `MathEconLibTest/`, as appropriate.
+   The pin module imports **only** the intended public umbrella
    (`MathEconLib`, or a layer umbrella such as `MathEconLib.Mechanism`), never the leaf
    that defines the declaration and never `MathEconLibExamples` unless the test is about
    that example. `rg '^(public )?import ' <file>` shows this.
@@ -226,19 +237,29 @@ Establish that commit from exact evidence only, in this order:
    `base.sha` or `pull/<n>/merge` ref, which reflect today, not the run.
 
 Read the checkout step in the workflow the run used (for `pull_request` events, the one
-on the merge ref, not necessarily `$head`'s). In this repository a same-repository PR
-checks out the head branch itself, so its tested base is the head's own ancestry
-(normally `$merge`), not `main`; a fork PR checks out the merge ref; a merge-queue run
-checks out `merge_group.head_sha`. A run may also push a commit (regenerated imports),
-so check its SHA against `$head`.
+on the merge ref, not necessarily `$head`'s). Typical shapes, which are only hypotheses
+and yield to the checkout log whenever it says otherwise: a same-repository PR checks
+out the head branch itself, a fork PR checks out the merge ref, a merge-queue run checks
+out `merge_group.head_sha`. A run may also push a commit (regenerated imports), so check
+its SHA against `$head`.
 
-Then compare the tested base (or `$merge` when CI ran the head as-is) with `$base`:
+When the log shows the head was built directly, report `tested: head <sha> as checked
+out (no integrated base)`. Report a base only if the run recorded one, and say what kind
+it is: a cache key, `actions/cache` restore SHA, or comparison/baseline ref is
+**cache/comparison metadata**, not an integrated base. Never present today's
+`git merge-base "$base" "$head"` as the run's base: `main` and the head may have moved,
+and the run never merged anything. Use `$merge` only as a **drift reference**, labelled
+as such.
+
+Then compare the run-recorded integrated base (from a merge checkout) or, failing that,
+the drift reference `$merge` with `$base`:
 `git diff --stat <tested> "$base" -- lean-toolchain lake-manifest.json lakefile.toml
 .github/workflows scripts CONTRIBUTING.md docs/REVIEWING.md docs/TOOLING.md`. Flag as
 substantive drift a Lean or Mathlib change, a new or changed CI step or linter, a new
 baseline file, or a changed verification or routing rule; cosmetic edits are not. With
-substantive drift, report green as `green on old base <sha>` and current-base status as
-`not validated on <base sha>`; it is not merge-ready evidence. Without drift, say so.
+substantive drift, report green as `green on old integrated base <sha>` or
+`green at head only`, according to the evidence. Neither validates the current base.
+Without drift, say so; that alone does not establish current-base validation.
 
 ## 7. Report
 
@@ -246,15 +267,17 @@ substantive drift, report green as `green on old base <sha>` and current-base st
 Reviewed: <head SHA> (<head repo>:<head ref> | unverified)
 Bases:  PR API base.sha <sha | unverified>   latest <base ref> <sha>   merge base <sha>
         pull/<n>/merge <sha> = <first parent> + <head>   (current ref, not a run)
-Route: leaf | design-first (<issue link or "none found">)
+Route: leaf | design-first (path | content: <which>; <issue link or "none found">)
 Summary vs diff: <unaccounted paths / unsupported claims, or "consistent">
 Ran:    <exact command> -> <exit code / key output line>
 Unavailable / not applicable: <check> - <absent file or missing baseline at <sha>>
 Not run: <command> - <reason>
-Hosted CI: <run id + conclusion> tested <SHA> on base <SHA> (evidence: <log line |
-           artifact>) | tested base unverified (<why>) | not observed
-Drift <tested or merge base> -> <latest base>: <substantive items | none>
-Status: green on old base <sha> | validated on current base <sha> | not validated
+Hosted CI: <run id + conclusion> tested <SHA> (merge of <head> into <base> | head as
+           checked out, no integrated base) (evidence: <log line | artifact>)
+           [recorded cache/comparison ref <sha>, not a tested base] | tested base
+           unverified (<why>) | not observed
+Drift <integrated base | merge base (drift reference, not tested)> -> <latest base>: <substantive items | none>
+Status: green on old integrated base <sha> | green at head only | validated on current base <sha> | not validated
 Blockers / Optional improvements / Future redesign  (docs/TOOLING.md classifications)
 ```
 
