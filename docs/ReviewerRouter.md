@@ -1,10 +1,11 @@
 # Reviewer router pilot
 
 Status: **pilot, read-only, not deployed.** It is not wired into CI and has no
-workflow, token, or schedule. Its output is advisory. It does not request
-reviewers and does not evaluate any approval policy. The two-approval
-recommendation in #570 is out of scope here: this tool neither applies nor
-enforces it.
+workflow, token, or schedule. Its output is advisory. It does not request or
+assign reviewers and does not evaluate any approval policy. #570 and #178
+recommend two human reviews with complementary expertise, with exceptions.
+The tool prints that context but neither applies nor enforces it, and it is
+not an approval gate.
 
 `scripts/reviewer_router.py` is a Python standard-library CLI. For one PR it
 reports:
@@ -25,21 +26,70 @@ reports:
 2. **Ignored generated churn**: `lake-manifest.json`, and the root umbrella
    files (`MathEconLib.lean`, `MathEconLibTest.lean`, `MathEconLibExamples.lean`)
    when only their import lines change.
-3. **Human coverage, kept separate from pending requests.** Coverage counts
-   only an approval or change request on the current head commit. An approval
-   on an older commit is listed as stale and does not count. Comment-only
-   reviews are listed but do not count. Requested users and teams are listed
-   separately as pending. Bots (`type: Bot` or `[bot]` logins) and the PR
-   author are excluded everywhere.
-4. **At most one complementary candidate per lane without attributable
-   coverage.** Candidates come from commit authors on the lane's changed files
-   before the PR was created. When a file has no path history (a new file, or
-   one renamed or squashed), the tool falls back to its parent directory,
-   marked with a trailing `/`. Every candidate comes with commit links. The
-   tool excludes the author, bots, everyone who already reviewed, pending
-   requestees, and anyone already shortlisted for the other lane. It
-   **abstains** when no account has at least 2 attributed commits, when the
-   top accounts tie, or when history cannot be read.
+3. **Human review state.** Each reviewer's latest decisive review is
+   classified as current-head (approval or change request on the head commit),
+   stale (on an older commit; never counted), commit-unknown, or dismissed.
+   Comment-only reviews are listed but do not count. Requested users and teams
+   are listed separately as pending.
+4. **Re-review suggestions**, separate from new-reviewer suggestions: roster
+   reviewers whose latest approval or change request is on an older head.
+   Each reviewer appears once. Reviewers already re-requested (pending) are
+   listed as such and not repeated; reviewers with a current-head decision and
+   off-roster accounts are never suggested.
+5. **At most one new candidate per lane**, drawn only from roster members
+   listed for that lane. Public commit history on the lane's changed paths
+   (before the PR was created; parent-directory fallback marked with a
+   trailing `/`) only **ranks** them; history never makes anyone eligible.
+   The author, automation, anyone who reviewed, pending requestees, re-review
+   suggestions, and the other lane's candidate are excluded. The tool
+   **abstains** when no roster member remains, when history does not rank
+   them (they are listed as unranked), when the top members tie (listed as
+   tied), or when history could not be read.
+
+## The roster (required; fail closed)
+
+The router needs `--roster FILE`, a caller-provided list of eligible human
+reviewers and their lanes. **Maintainers must author and authorize the real
+roster.** None is committed. `CODEOWNERS`, commit history, and past reviews
+are not a roster. Without a roster, or with an empty, malformed, or
+all-automation one, the CLI exits `4` before any API call and prints nothing
+to stdout. A malformed entry rejects the whole file.
+
+```json
+{
+  "reviewers": [
+    {"login": "some-login", "lanes": ["econ-math-semantics"]},
+    {"login": "other-login", "lanes": ["lean-api-design"]},
+    {"login": "third-login", "lanes": ["econ-math-semantics", "lean-api-design"]}
+  ]
+}
+```
+
+`docs/reviewer-roster.sample.json` is a **synthetic** sample with placeholder
+accounts. It is marked `"synthetic": true`, and the router refuses it unless
+`--allow-synthetic-roster` is passed (demonstrations and tests only).
+
+Automation is excluded even if listed: any account with API `type: Bot`, any
+login ending in `[bot]`, any login containing `claude`, and a fixed list of
+known automation accounts (`github-actions`, `dependabot`, `copilot`,
+`copilot-pull-request-reviewer`, `renovate`, `codecov`, ...). All comparisons
+are case-insensitive.
+
+**Lane coverage needs explicit scope.** A current-head review covers a lane
+only when the reviewer's roster entry lists that lane alone. A reviewer listed
+for both lanes is reported as "reviewed on head; scope not explicit" for both,
+not as covering both. An off-roster reviewer's head review is reported but
+not attributed to a lane. Touching shared source paths is never lane
+coverage.
+
+## Partial data
+
+A failed or capped page of PR files or reviews, a missing head SHA, a review
+without a commit, a missing `requested_reviewers` field, or a failed history
+read is reported under **Data gaps** and changes the wording: lanes become
+"unknown" rather than "no current-head review", re-review suggestions carry
+caveats, and a docs-only abstention says absence is not confirmed. Only a
+failure to read the PR object itself blocks the report (exit `3`).
 
 Recent public activity is not availability or proof of expertise. A candidate
 is a pointer to evidence for a maintainer to weigh. It is not a
@@ -48,15 +98,16 @@ recommendation to request anyone.
 ## Usage
 
 ```sh
-python3 scripts/reviewer_router.py 386                      # Markdown report
-python3 scripts/reviewer_router.py 386 --format json
-python3 scripts/reviewer_router.py 386 --record out.json    # save API responses
-python3 scripts/reviewer_router.py 386 --replay out.json    # rerun offline
-python3 scripts/tests/test_reviewer_router.py               # offline tests
+python3 scripts/reviewer_router.py 386 --roster ROSTER.json            # Markdown report
+python3 scripts/reviewer_router.py 386 --roster ROSTER.json --format json
+python3 scripts/reviewer_router.py 386 --roster ROSTER.json --record out.json
+python3 scripts/reviewer_router.py 386 --roster ROSTER.json --replay out.json
+python3 scripts/tests/test_reviewer_router.py                          # offline tests
 ```
 
 Exit codes: `0` for a report (abstentions included), `2` for a usage error,
-`3` when the PR itself could not be read (access blocker).
+`3` when the PR itself could not be read (access blocker), `4` when no usable
+roster was given.
 
 ## Safety properties
 
@@ -80,10 +131,12 @@ Exit codes: `0` for a report (abstentions included), `2` for a usage error,
   whose email is not linked to an account are counted as unattributed and
   dropped. Path history does not follow renames, which is why the directory
   fallback exists.
-- Lane attribution of a reviewer is a proxy: a reviewer covers a lane if they
-  appear in that lane's path history. Both lanes often share paths, so the
-  history mostly separates them through the complementary-candidate rule,
-  not through distinct expertise.
+- Lane membership comes only from the roster. The tool cannot see what a
+  reviewer actually examined, so a review by a reviewer listed for both lanes
+  is never counted as covering either lane specifically.
+- Automation detection is by API type, `[bot]` suffix, a `claude` substring,
+  and a fixed list. An unlisted automation account with type `User` on a
+  roster would be treated as human; keep the roster human-only.
 - A merged PR is judged against its current review state and its final head
   commit.
 
@@ -94,8 +147,8 @@ Exit codes: `0` for a report (abstentions included), `2` for a usage error,
 2. For any automation: a workflow change, which needs CI and branch-protection
    owner review, and a token with the narrowest read scope. Any posting
    permission needs separate approval.
-3. Confirmation that naming individuals from public commit history is
-   acceptable to the people named, with an opt-out list.
+3. A maintainer-authored roster of eligible humans and lanes, with consent
+   from the people listed; the synthetic sample is not one.
 4. A decision kept separate from this tool on the #570 approval policy. The
    router must not count toward or gate merges unless maintainers decide
    otherwise.
