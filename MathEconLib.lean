@@ -73,6 +73,7 @@ public import MathEconLib.ForMathlib.Analysis.Convex.Hinge
 public import MathEconLib.ForMathlib.Analysis.Convex.PositiveExtension
 public import MathEconLib.ForMathlib.Analysis.Convex.PositiveValuation
 public import MathEconLib.ForMathlib.Analysis.Convex.Stiemke
+public import MathEconLib.ForMathlib.Analysis.InnerProductSpace.Approachability
 public import MathEconLib.ForMathlib.ApproximateSelection
 public import MathEconLib.ForMathlib.BirkhoffHopf
 public import MathEconLib.ForMathlib.Combinatorics.Quiver.Path.Potential
@@ -107,6 +108,7 @@ public import MathEconLib.ForMathlib.StochasticOrder
 public import MathEconLib.ForMathlib.Topology.MetricSpace.CoverMax
 public import MathEconLib.ForMathlib.Uniform
 public import MathEconLib.ForMathlib.WeightedSum
+public import MathEconLib.GameTheory.Approachability.Basic
 public import MathEconLib.GameTheory.Equilibrium.Choice
 public import MathEconLib.GameTheory.Equilibrium.Problem
 public import MathEconLib.GameTheory.Stochastic.Basic
